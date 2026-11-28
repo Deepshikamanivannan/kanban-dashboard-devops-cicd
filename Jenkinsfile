@@ -1,11 +1,5 @@
-
 pipeline {
     agent any
-
-    environment {
-        IMAGE_NAME = 'deepshikamanivannan/kanban-dashboard'
-        IMAGE_TAG = "build-${BUILD_NUMBER}"
-    }
 
     stages {
 
@@ -15,32 +9,32 @@ pipeline {
             }
         }
 
-        stage('Docker Build') {
+        stage('Docker Version') {
             steps {
-                sh 'docker build -t ${IMAGE_NAME}:${IMAGE_TAG} .'
+                sh 'docker --version'
             }
         }
 
-        stage('Docker Hub Push') {
+        stage('Docker Build') {
             steps {
-                withCredentials([
-                    usernamePassword(
-                        credentialsId: 'dockerhub-creds',
-                        usernameVariable: 'DOCKERHUB_USER',
-                        passwordVariable: 'DOCKERHUB_TOKEN'
-                    )
-                ]) {
-                    sh '''
-                        echo "$DOCKERHUB_TOKEN" | docker login \
-                            --username "$DOCKERHUB_USER" \
-                            --password-stdin
-
-                        docker push "$IMAGE_NAME:$IMAGE_TAG"
-
-                        docker logout
-                    '''
-                }
+                sh 'docker build --progress=plain -t kanban-dashboard:latest .'
             }
+        }
+
+        stage('Verify Docker Image') {
+            steps {
+                sh 'docker images kanban-dashboard'
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Jenkins pipeline completed successfully!'
+        }
+
+        failure {
+            echo 'Jenkins pipeline failed. Check Console Output.'
         }
     }
 }
