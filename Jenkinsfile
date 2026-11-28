@@ -17,7 +17,7 @@ pipeline {
 
         stage('Docker Build') {
             steps {
-                sh 'docker build --progress=plain -t kanban-dashboard:latest .'
+                sh 'docker build -t kanban-dashboard:latest .'
             }
         }
 
