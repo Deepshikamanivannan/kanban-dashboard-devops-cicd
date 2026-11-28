@@ -9,25 +9,13 @@ pipeline {
             }
         }
 
-        stage('Install Dependencies') {
-            steps {
-                sh 'npm ci --verbose --no-audit --no-fund'
-            }
-        }
-
-        stage('React Production Build') {
-            steps {
-                sh 'npm run build'
-            }
-        }
-
         stage('Docker Version') {
             steps {
                 sh 'docker --version'
             }
         }
 
-        stage('Docker Build') {
+        stage('Build React Docker Image') {
             steps {
                 sh 'docker build -t kanban-dashboard:latest .'
             }
