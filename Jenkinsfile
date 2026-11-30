@@ -8,9 +8,11 @@ pipeline {
 
     environment {
         DOCKERHUB_REPO = 'deepshikamanivannan/kanban-dashboard'
-        APP_HOST = '172.31.10.8'
+        APP_HOST = '172.31.5.86'
         APP_PORT = '8080'
+        TEST_PORT = '8081'
         CONTAINER_NAME = 'kanban-app'
+        CANDIDATE_NAME = 'kanban-app-candidate'
     }
 
     stages {
@@ -22,7 +24,6 @@ pipeline {
                         script: 'git rev-parse --short=7 HEAD',
                         returnStdout: true
                     ).trim()
-
                     env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA}"
                     env.IMAGE_NAME = "${DOCKERHUB_REPO}:${IMAGE_TAG}"
                 }
@@ -59,7 +60,7 @@ pipeline {
             }
         }
 
-        stage('Deploy to Application EC2') {
+        stage('Deploy Candidate') {
             steps {
                 withCredentials([sshUserPrivateKey(
                     credentialsId: 'app-ec2-ssh',
@@ -69,15 +70,11 @@ pipeline {
                     sh '''
                         set -eu
 
-                        ssh -i "$SSH_KEY" \
-                          -o StrictHostKeyChecking=yes \
-                          "$SSH_USER@$APP_HOST" \
+                        ssh -i "$SSH_KEY" "$SSH_USER@$APP_HOST" \
                           "docker pull '$IMAGE_NAME'"
 
-                        ssh -i "$SSH_KEY" \
-                          -o StrictHostKeyChecking=yes \
-                          "$SSH_USER@$APP_HOST" \
-                          "docker rm -f '${CONTAINER_NAME}-candidate' 2>/dev/null || true; docker run -d --name '${CONTAINER_NAME}-candidate' -p ${APP_PORT}:8080 '$IMAGE_NAME'"
+                        ssh -i "$SSH_KEY" "$SSH_USER@$APP_HOST" \
+                          "docker rm -f '$CANDIDATE_NAME' 2>/dev/null || true; docker run -d --name '$CANDIDATE_NAME' -p ${TEST_PORT}:8080 '$IMAGE_NAME'"
                     '''
                 }
             }
@@ -89,12 +86,13 @@ pipeline {
                     try {
                         sh '''
                             for i in $(seq 1 12); do
-                              if curl -fsS "http://${APP_HOST}:${APP_PORT}/" >/dev/null; then
+                              if curl -fsS "http://${APP_HOST}:${TEST_PORT}/" >/dev/null; then
+                                echo "Candidate health check passed"
                                 exit 0
                               fi
                               sleep 5
                             done
-                            echo "Application health check failed"
+                            echo "Candidate health check failed"
                             exit 1
                         '''
 
@@ -104,28 +102,22 @@ pipeline {
                             usernameVariable: 'SSH_USER'
                         )]) {
                             sh '''
-                                ssh -i "$SSH_KEY" \
-                                  -o StrictHostKeyChecking=yes \
-                                  "$SSH_USER@$APP_HOST" \
-                                  "docker rm -f '$CONTAINER_NAME' 2>/dev/null || true; docker rename '${CONTAINER_NAME}-candidate' '$CONTAINER_NAME'"
+                                ssh -i "$SSH_KEY" "$SSH_USER@$APP_HOST" \
+                                  "docker rm -f '$CONTAINER_NAME' 2>/dev/null || true; docker stop '$CANDIDATE_NAME'; docker rename '$CANDIDATE_NAME' '$CONTAINER_NAME'; docker rm -f kanban-app-previous 2>/dev/null || true; docker run -d --name kanban-app-previous -p 8082:8080 \$(docker inspect -f '{{.Config.Image}}' '$CONTAINER_NAME' 2>/dev/null || echo '')"
                             '''
                         }
                     } catch (err) {
-                        echo 'Health check or promotion failed. Starting rollback.'
-
+                        echo 'Candidate failed. Removing candidate; existing app is retained.'
                         withCredentials([sshUserPrivateKey(
                             credentialsId: 'app-ec2-ssh',
                             keyFileVariable: 'SSH_KEY',
                             usernameVariable: 'SSH_USER'
                         )]) {
                             sh '''
-                                ssh -i "$SSH_KEY" \
-                                  -o StrictHostKeyChecking=yes \
-                                  "$SSH_USER@$APP_HOST" \
-                                  "docker rm -f '${CONTAINER_NAME}-candidate' 2>/dev/null || true"
+                                ssh -i "$SSH_KEY" "$SSH_USER@$APP_HOST" \
+                                  "docker rm -f '$CANDIDATE_NAME' 2>/dev/null || true"
                             '''
                         }
-
                         throw err
                     }
                 }
@@ -135,13 +127,10 @@ pipeline {
 
     post {
         success {
-            echo "Deployment successful: ${DOCKERHUB_REPO}:${IMAGE_TAG}"
+            echo "Deployment successful: ${IMAGE_NAME}"
         }
         failure {
             echo 'Pipeline failed. Check the failed stage and deployment logs.'
-        }
-        always {
-            sh 'docker image prune -f || true'
         }
     }
 }
