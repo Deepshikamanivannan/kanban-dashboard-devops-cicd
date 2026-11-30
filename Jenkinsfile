@@ -1,186 +1,195 @@
 pipeline {
     agent any
 
-    options {
-        timestamps()
-        disableConcurrentBuilds()
-    }
-
     environment {
         DOCKERHUB_REPO = 'deepshikamanivannan/kanban-dashboard'
+
         APP_HOST = '172.31.5.86'
+        APP_USER = 'ubuntu'
+
         APP_PORT = '8080'
         TEST_PORT = '8081'
+
         CONTAINER_NAME = 'kanban-app'
         CANDIDATE_NAME = 'kanban-app-candidate'
         PREVIOUS_NAME = 'kanban-app-previous'
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 checkout scm
+
                 script {
                     env.GIT_SHA = sh(
                         script: 'git rev-parse --short=7 HEAD',
                         returnStdout: true
                     ).trim()
 
-                    env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA}"
+                    env.IMAGE_TAG = "${BUILD_NUMBER}-${GIT_SHA}"
                     env.IMAGE_NAME = "${DOCKERHUB_REPO}:${IMAGE_TAG}"
                 }
+
+                echo "Building image: ${IMAGE_NAME}"
             }
         }
 
-        stage('Build Docker Image') {
+        stage('Docker Build') {
             steps {
-                sh 'docker build -t "$IMAGE_NAME" .'
+                sh '''
+                    set -e
+
+                    docker build -t "$IMAGE_NAME" .
+
+                    docker image inspect "$IMAGE_NAME" > /dev/null
+
+                    echo "Docker image build successful"
+                '''
             }
         }
 
-        stage('Verify Image') {
+        stage('Docker Hub Push') {
             steps {
-                sh 'docker image inspect "$IMAGE_NAME" >/dev/null'
-            }
-        }
-
-        stage('Push to Docker Hub') {
-            steps {
-                withCredentials([usernamePassword(
-                    credentialsId: 'dockerhub-creds',
-                    usernameVariable: 'DOCKER_USER',
-                    passwordVariable: 'DOCKER_PASS'
-                )]) {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DOCKERHUB_USER',
+                        passwordVariable: 'DOCKERHUB_TOKEN'
+                    )
+                ]) {
                     sh '''
-                        set -eu
-                        set +x
-                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+                        set -e
 
-                        echo "$DOCKER_PASS" | docker login \
-                          -u "$DOCKER_USER" --password-stdin
+                        echo "$DOCKERHUB_TOKEN" | docker login \
+                            -u "$DOCKERHUB_USER" \
+                            --password-stdin
 
                         docker push "$IMAGE_NAME"
+
+                        docker logout
                     '''
                 }
             }
         }
 
-        stage('Deploy and Verify') {
+        stage('Deploy to Application EC2') {
             steps {
-                withCredentials([sshUserPrivateKey(
-                    credentialsId: 'app-ec2-ssh',
-                    keyFileVariable: 'SSH_KEY',
-                    usernameVariable: 'SSH_USER'
-                )]) {
+                sshagent(credentials: ['app-ec2-ssh']) {
                     sh '''
-                        set -eu
+                        set -e
 
-                        ssh -i "$SSH_KEY" \
-                          -o BatchMode=yes \
-                          -o StrictHostKeyChecking=yes \
-                          "$SSH_USER@$APP_HOST" \
-                          "APP_IMAGE='$IMAGE_NAME' \
-                           APP_PORT='$APP_PORT' \
-                           TEST_PORT='$TEST_PORT' \
-                           CONTAINER_NAME='$CONTAINER_NAME' \
-                           CANDIDATE_NAME='$CANDIDATE_NAME' \
-                           PREVIOUS_NAME='$PREVIOUS_NAME' bash -s" <<'REMOTE'
+                        ssh -o BatchMode=yes \
+                            -o StrictHostKeyChecking=yes \
+                            "$APP_USER@$APP_HOST" \
+                            "APP_IMAGE='$IMAGE_NAME' \
+                             APP_PORT='$APP_PORT' \
+                             TEST_PORT='$TEST_PORT' \
+                             CONTAINER_NAME='$CONTAINER_NAME' \
+                             CANDIDATE_NAME='$CANDIDATE_NAME' \
+                             PREVIOUS_NAME='$PREVIOUS_NAME' bash -s" <<'REMOTE'
 
-                        set -eu
+set -eu
 
-                        echo "Pulling new image..."
-                        docker pull "$APP_IMAGE"
+echo "Pulling Docker image..."
+docker pull "$APP_IMAGE"
 
-                        echo "Starting candidate on port $TEST_PORT..."
-                        docker rm -f "$CANDIDATE_NAME" 2>/dev/null || true
+echo "Removing old candidate if present..."
+docker rm -f "$CANDIDATE_NAME" >/dev/null 2>&1 || true
 
-                        docker run -d \
-                          --name "$CANDIDATE_NAME" \
-                          -p "127.0.0.1:${TEST_PORT}:8080" \
-                          "$APP_IMAGE"
+echo "Starting candidate container..."
+docker run -d \
+    --name "$CANDIDATE_NAME" \
+    -p "127.0.0.1:$TEST_PORT:8080" \
+    "$APP_IMAGE"
 
-                        echo "Checking candidate health..."
-                        CANDIDATE_OK=0
+echo "Checking candidate health..."
 
-                        for i in $(seq 1 12); do
-                            if docker exec "$CANDIDATE_NAME" \
-                              wget -q -O /dev/null \
-                              http://127.0.0.1:8080/; then
-                                CANDIDATE_OK=1
-                                break
-                            fi
-                            sleep 5
-                        done
+CANDIDATE_HEALTHY=false
 
-                        if [ "$CANDIDATE_OK" -ne 1 ]; then
-                            echo "Candidate health check failed."
-                            docker rm -f "$CANDIDATE_NAME" || true
-                            exit 1
-                        fi
+for attempt in $(seq 1 10); do
+    if docker exec "$CANDIDATE_NAME" \
+        wget -q -O /dev/null http://127.0.0.1:8080/; then
+        CANDIDATE_HEALTHY=true
+        break
+    fi
 
-                        echo "Candidate health check passed."
+    sleep 3
+done
 
-                        HAD_PREVIOUS=0
+if [ "$CANDIDATE_HEALTHY" != "true" ]; then
+    echo "Candidate health check failed"
+    docker rm -f "$CANDIDATE_NAME" || true
+    exit 1
+fi
 
-                        if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-                            echo "Preserving existing application..."
+echo "Candidate health check passed"
 
-                            docker rm -f "$PREVIOUS_NAME" 2>/dev/null || true
-                            docker stop "$CONTAINER_NAME"
-                            docker rename "$CONTAINER_NAME" "$PREVIOUS_NAME"
-                            HAD_PREVIOUS=1
-                        fi
+echo "Preparing production deployment..."
 
-                        echo "Promoting new application..."
+docker rm -f "$PREVIOUS_NAME" >/dev/null 2>&1 || true
 
-                        docker rm -f "$CANDIDATE_NAME"
+if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    docker stop "$CONTAINER_NAME"
+    docker rename "$CONTAINER_NAME" "$PREVIOUS_NAME"
+    echo "Previous application saved"
+fi
 
-                        if ! docker run -d \
-                          --name "$CONTAINER_NAME" \
-                          -p "${APP_PORT}:8080" \
-                          "$APP_IMAGE"; then
+docker rm -f "$CANDIDATE_NAME" >/dev/null 2>&1 || true
 
-                            echo "New application failed to start."
+echo "Starting new production container..."
 
-                            if [ "$HAD_PREVIOUS" -eq 1 ]; then
-                                docker rename "$PREVIOUS_NAME" "$CONTAINER_NAME"
-                                docker start "$CONTAINER_NAME"
-                                echo "Previous application restored."
-                            fi
+if ! docker run -d \
+    --restart unless-stopped \
+    --name "$CONTAINER_NAME" \
+    -p "$APP_PORT:8080" \
+    "$APP_IMAGE"; then
 
-                            exit 1
-                        fi
+    echo "New container failed to start"
 
-                        echo "Checking promoted application..."
-                        PROMOTION_OK=0
+    if docker container inspect "$PREVIOUS_NAME" >/dev/null 2>&1; then
+        docker rename "$PREVIOUS_NAME" "$CONTAINER_NAME"
+        docker start "$CONTAINER_NAME"
+        echo "Previous application restored"
+    fi
 
-                        for i in $(seq 1 12); do
-                            if docker exec "$CONTAINER_NAME" \
-                              wget -q -O /dev/null \
-                              http://127.0.0.1:8080/; then
-                                PROMOTION_OK=1
-                                break
-                            fi
-                            sleep 5
-                        done
+    exit 1
+fi
 
-                        if [ "$PROMOTION_OK" -ne 1 ]; then
-                            echo "Promotion health check failed."
-                            docker rm -f "$CONTAINER_NAME" || true
+echo "Checking production health..."
 
-                            if [ "$HAD_PREVIOUS" -eq 1 ]; then
-                                docker rename "$PREVIOUS_NAME" "$CONTAINER_NAME"
-                                docker start "$CONTAINER_NAME"
-                                echo "Rollback successful."
-                            fi
+PRODUCTION_HEALTHY=false
 
-                            exit 1
-                        fi
+for attempt in $(seq 1 10); do
+    if docker exec "$CONTAINER_NAME" \
+        wget -q -O /dev/null http://127.0.0.1:8080/; then
+        PRODUCTION_HEALTHY=true
+        break
+    fi
 
-                        echo "Deployment successful!"
-                        echo "Active image: $APP_IMAGE"
+    sleep 3
+done
 
-                        REMOTE
+if [ "$PRODUCTION_HEALTHY" != "true" ]; then
+    echo "Production health check failed"
+
+    docker rm -f "$CONTAINER_NAME" || true
+
+    if docker container inspect "$PREVIOUS_NAME" >/dev/null 2>&1; then
+        docker rename "$PREVIOUS_NAME" "$CONTAINER_NAME"
+        docker start "$CONTAINER_NAME"
+        echo "Rollback successful: previous application restored"
+    else
+        echo "No previous application available for rollback"
+    fi
+
+    exit 1
+fi
+
+echo "Deployment successful!"
+echo "Active image: $APP_IMAGE"
+
+REMOTE
                     '''
                 }
             }
@@ -189,11 +198,15 @@ pipeline {
 
     post {
         success {
-            echo "Deployment successful: ${IMAGE_NAME}"
+            echo 'CI/CD pipeline completed successfully!'
         }
 
         failure {
-            echo 'Pipeline failed. Check the failed stage and deployment logs.'
+            echo 'CI/CD pipeline failed. Check the failed stage in console output.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
         }
     }
 }
